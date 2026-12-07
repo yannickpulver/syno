@@ -20,6 +20,7 @@ syno find "*.mp4" --in /video      # another folder (repeatable)
 syno find hochzeit --all           # every shared folder (slow on a big NAS)
 syno find sunset --ext raf --json  # one JSON object per hit
 syno shares                        # list shared folders
+syno thumb /photo/a.jpg -o previews  # download thumbnails (--size small|medium|large)
 ```
 
 Without `*` or `?`, the pattern matches anywhere in the name, case-insensitive.

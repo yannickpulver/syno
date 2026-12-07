@@ -51,6 +51,18 @@ enum Cmd {
     },
     /// List the shared folders
     Shares,
+    /// Download thumbnails of NAS files into a local folder
+    Thumb {
+        /// NAS paths, e.g. /photo/2026/DSC_0042.JPG
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Local folder to write the JPGs to
+        #[arg(long, short, default_value = ".")]
+        out: std::path::PathBuf,
+        /// small, medium or large
+        #[arg(long, default_value = "medium")]
+        size: String,
+    },
     /// Set up (or change) the NAS connection and default folders
     Setup,
 }
@@ -80,6 +92,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let result = match cli.command {
         Cmd::Setup => unreachable!(),
         Cmd::Shares => nas.shares().map(|shares| shares.iter().for_each(|s| println!("{s}"))),
+        Cmd::Thumb { paths, out, size } => nas.thumbs(&paths, &out, &size),
         Cmd::Find { pattern, folders, all, ext, dirs, files, json } => {
             let folders = if all {
                 nas.shares()?
@@ -195,6 +208,60 @@ impl Nas {
             Ok(response["data"].clone())
         } else {
             Err(format!("{api} {method} failed (Synology error {})", response["error"]["code"]))
+        }
+    }
+
+    /// Save each file's thumbnail as `<out>/<name>.jpg` and print the local path.
+    /// A file that fails is reported and skipped.
+    fn thumbs(&self, paths: &[String], out: &std::path::Path, size: &str) -> Result<(), String> {
+        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+        let mut failed = 0;
+        let mut used = std::collections::HashSet::new();
+        for path in paths {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            // Same name from different folders gets a numbered suffix instead of overwriting.
+            let file = (1..)
+                .map(|n| if n == 1 { format!("{stem}.jpg") } else { format!("{stem} ({n}).jpg") })
+                .find(|f| used.insert(f.clone()))
+                .unwrap();
+            let target = out.join(file);
+            match self.thumb(path, size).and_then(|bytes| std::fs::write(&target, bytes).map_err(|e| e.to_string())) {
+                Ok(()) => println!("{}", target.display()),
+                Err(e) => {
+                    eprintln!("{path}: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        if failed == 0 { Ok(()) } else { Err(format!("{failed} of {} thumbnails failed", paths.len())) }
+    }
+
+    fn thumb(&self, path: &str, size: &str) -> Result<Vec<u8>, String> {
+        let response = self
+            .http
+            .get(format!("{}/entry.cgi", self.base))
+            .query(&[
+                ("api", "SYNO.FileStation.Thumb"),
+                ("version", "2"),
+                ("method", "get"),
+                ("path", path),
+                ("size", size),
+                ("_sid", &self.sid),
+            ])
+            .send()
+            .map_err(|e| e.to_string())?;
+        let is_image = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("image/"));
+        let bytes = response.bytes().map_err(|e| e.to_string())?;
+        if is_image {
+            Ok(bytes.to_vec())
+        } else {
+            // Errors come back as JSON instead of an image.
+            Err(format!("no thumbnail ({})", truncate(&String::from_utf8_lossy(&bytes))))
         }
     }
 
