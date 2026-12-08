@@ -63,8 +63,25 @@ enum Cmd {
         #[arg(long, default_value = "medium")]
         size: String,
     },
+    /// Copy files or folders to another folder on the NAS (the NAS copies, nothing passes through this machine)
+    Cp(Transfer),
+    /// Move files or folders to another folder on the NAS
+    Mv(Transfer),
     /// Set up (or change) the NAS connection and default folders
     Setup,
+}
+
+#[derive(clap::Args)]
+struct Transfer {
+    /// NAS paths, then the destination folder, e.g. /photo/a.jpg /photo/b.jpg /backup/2026
+    #[arg(required = true, num_args = 2.., value_name = "PATH")]
+    paths: Vec<String>,
+    /// Replace files that already exist at the destination
+    #[arg(long, conflicts_with = "skip")]
+    overwrite: bool,
+    /// Keep files that already exist at the destination
+    #[arg(long)]
+    skip: bool,
 }
 
 struct Nas {
@@ -93,6 +110,8 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Setup => unreachable!(),
         Cmd::Shares => nas.shares().map(|shares| shares.iter().for_each(|s| println!("{s}"))),
         Cmd::Thumb { paths, out, size } => nas.thumbs(&paths, &out, &size),
+        Cmd::Cp(t) => nas.transfer(&t, false),
+        Cmd::Mv(t) => nas.transfer(&t, true),
         Cmd::Find { pattern, folders, all, ext, dirs, files, json } => {
             let folders = if all {
                 nas.shares()?
@@ -207,7 +226,12 @@ impl Nas {
         if response["success"].as_bool() == Some(true) {
             Ok(response["data"].clone())
         } else {
-            Err(format!("{api} {method} failed (Synology error {})", response["error"]["code"]))
+            let error = &response["error"];
+            let mut message = format!("{api} {method} failed ({})", reason(&error["code"]));
+            if error["errors"].is_array() {
+                message += &format!(": {}", file_errors(&error["errors"]));
+            }
+            Err(message)
         }
     }
 
@@ -262,6 +286,46 @@ impl Nas {
         } else {
             // Errors come back as JSON instead of an image.
             Err(format!("no thumbnail ({})", truncate(&String::from_utf8_lossy(&bytes))))
+        }
+    }
+
+    /// Copy (or move) on the NAS and wait until it is done, showing progress on stderr.
+    /// Without --overwrite or --skip, an existing file at the destination is an error.
+    fn transfer(&self, t: &Transfer, remove_src: bool) -> Result<(), String> {
+        let (sources, dest) = t.paths.split_at(t.paths.len() - 1);
+        let mut params = vec![
+            ("path", serde_json::to_string(sources).unwrap()),
+            // Quoted, so a folder name like "2026" isn't parsed as a number.
+            ("dest_folder_path", serde_json::to_string(&dest[0]).unwrap()),
+            ("remove_src", remove_src.to_string()),
+        ];
+        if t.overwrite || t.skip {
+            params.push(("overwrite", t.overwrite.to_string()));
+        }
+        let task = self.call("SYNO.FileStation.CopyMove", "start", &params)?;
+        let taskid = task["taskid"].as_str().ok_or("copy did not return a task id")?;
+        let taskid = [("taskid", format!("\"{taskid}\""))];
+
+        let verb = if remove_src { "moving" } else { "copying" };
+        // Progress only on a terminal, so logs and pipes stay clean.
+        let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+        loop {
+            let status = self.call("SYNO.FileStation.CopyMove", "status", &taskid)?;
+            if status["finished"].as_bool() == Some(true) {
+                if tty {
+                    eprint!("\r\x1b[K");
+                }
+                return if status["status"] == "FAIL" {
+                    Err(format!("{verb} failed: {}", file_errors(&status["errors"])))
+                } else {
+                    Ok(())
+                };
+            }
+            let progress = status["progress"].as_f64().unwrap_or(0.0);
+            if tty {
+                eprint!("\r{verb} {:.0}%   ", progress * 100.0);
+            }
+            sleep(Duration::from_millis(500));
         }
     }
 
@@ -336,6 +400,27 @@ impl Nas {
 /// is parsed as JSON and kills the task (error 600).
 fn glob(pattern: &str) -> String {
     if pattern.contains(['*', '?']) { pattern.into() } else { format!("*{pattern}*") }
+}
+
+/// `[{"code":1003,"path":"/a.jpg"}]` → `/a.jpg: already exists (use --overwrite or --skip)`
+fn file_errors(errors: &Value) -> String {
+    let lines: Vec<String> = errors
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| format!("{}: {}", e["path"].as_str().unwrap_or("?"), reason(&e["code"])))
+        .collect();
+    if lines.is_empty() { "unknown error".into() } else { lines.join(", ") }
+}
+
+fn reason(code: &Value) -> String {
+    match code.as_i64() {
+        Some(408) => "not found".into(),
+        Some(1002) => "destination folder not found".into(),
+        Some(1003) => "already exists (use --overwrite or --skip)".into(),
+        Some(1004) => "a folder with that name is in the way".into(),
+        _ => format!("Synology error {code}"),
+    }
 }
 
 // MARK: - Output

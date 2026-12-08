@@ -21,7 +21,11 @@ syno find hochzeit --all           # every shared folder (slow on a big NAS)
 syno find sunset --ext raf --json  # one JSON object per hit
 syno shares                        # list shared folders
 syno thumb /photo/a.jpg -o previews  # download thumbnails (--size small|medium|large)
+syno cp /photo/a.jpg /photo/b /backup  # copy into /backup, on the NAS itself
+syno mv /photo/old /archive          # move
 ```
+
+`cp` and `mv` stop on a file that already exists at the destination. Pass `--overwrite` to replace it or `--skip` to keep it.
 
 Without `*` or `?`, the pattern matches anywhere in the name, case-insensitive.
 
