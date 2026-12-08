@@ -40,7 +40,7 @@ syno find --path bern --path export --ext jpg   # every JPG with "bern" and "exp
 syno find DSCF4358 --live             # skip the index, ask the NAS
 ```
 
-The index does not update itself: files added on the NAS show up after the next `syno index`. `syno find` prints how old the index is, and asks the NAS when the index does not cover the searched folders.
+The index does not update itself: files added on the NAS show up after the next `syno index`. `syno find` prints how old the index is, and asks the NAS when the index does not cover the searched folders. Once the index is older than two weeks, every command reminds you to refresh it.
 
 `thumb` and `get` write to the current folder by default and overwrite files with the same name. Two NAS files with the same name in one call become `name.jpg` and `name (2).jpg`.
 

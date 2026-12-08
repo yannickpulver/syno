@@ -62,6 +62,12 @@ impl Writer {
     }
 }
 
+/// Time since the last `syno index`, or `None` if it never ran.
+pub fn age() -> Option<Duration> {
+    let modified = std::fs::metadata(path()).and_then(|m| m.modified()).ok()?;
+    SystemTime::now().duration_since(modified).ok()
+}
+
 pub struct Index {
     pub header: Header,
     pub age: Duration,
@@ -72,12 +78,7 @@ pub struct Index {
 pub fn open() -> Result<Option<Index>, String> {
     let path = path();
     let Ok(file) = File::open(&path) else { return Ok(None) };
-    let age = file
-        .metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .unwrap_or_default();
+    let age = age().unwrap_or_default();
     let mut lines = BufReader::new(file).lines();
     let header = lines
         .next()

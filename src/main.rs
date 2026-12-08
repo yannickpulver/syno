@@ -150,6 +150,9 @@ fn run(cli: Cli) -> Result<(), String> {
         return setup();
     }
     let config = Config::load()?;
+    if !matches!(cli.command, Cmd::Index { .. }) {
+        warn_if_stale();
+    }
     match cli.command {
         Cmd::Setup => unreachable!(),
         Cmd::Cp(t) => with_nas(&config, |nas| nas.transfer(&t, false)),
@@ -167,6 +170,13 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             find(&config, &query, folders, all, live, json)
         }
+    }
+}
+
+/// A reminder on every command while the index is older than two weeks.
+fn warn_if_stale() {
+    if let Some(age) = index::age().filter(|age| age.as_secs() > 14 * 86_400) {
+        eprintln!("note: the index is {} old, run `syno index` to refresh it", ago(age));
     }
 }
 
