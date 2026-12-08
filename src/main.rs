@@ -5,7 +5,10 @@
 //! the macOS keychain.
 
 mod config;
+mod index;
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::Duration;
@@ -26,16 +29,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Find files by name. Without * or ?, the pattern matches anywhere in the name.
+    /// Find files by name. Uses the index from `syno index` when it covers the folders.
     Find {
-        /// Case-insensitive glob, e.g. "*bern*" or "DSC_0042"
-        pattern: String,
+        /// Case-insensitive glob on the name, e.g. "*bern*" or "DSC_0042".
+        /// Without * or ?, it matches anywhere in the name. Default: everything
+        pattern: Option<String>,
         /// Folder to search in (repeatable). Default: the folders from `syno setup`
         #[arg(long = "in", value_name = "PATH")]
         folders: Vec<String>,
-        /// Search every shared folder (slow on a big NAS)
+        /// Search every shared folder
         #[arg(long, conflicts_with = "folders")]
         all: bool,
+        /// Only hits whose full path contains this text (repeatable, case-insensitive)
+        #[arg(long = "path", value_name = "TEXT")]
+        path_terms: Vec<String>,
         /// Only this extension, e.g. mp4
         #[arg(long)]
         ext: Option<String>,
@@ -45,9 +52,21 @@ enum Cmd {
         /// Only files
         #[arg(long)]
         files: bool,
+        /// Ask the NAS even if the index covers the folders
+        #[arg(long)]
+        live: bool,
         /// Print one JSON object per hit
         #[arg(long)]
         json: bool,
+    },
+    /// Build the local index that makes `syno find` instant. Run it again to refresh
+    Index {
+        /// Folder to index (repeatable). Default: the folders from `syno setup`
+        #[arg(long = "in", value_name = "PATH")]
+        folders: Vec<String>,
+        /// Index every shared folder
+        #[arg(long, conflicts_with = "folders")]
+        all: bool,
     },
     /// List the shared folders
     Shares,
@@ -58,7 +77,7 @@ enum Cmd {
         paths: Vec<String>,
         /// Local folder to write the JPGs to
         #[arg(long, short, default_value = ".")]
-        out: std::path::PathBuf,
+        out: PathBuf,
         /// small, medium or large
         #[arg(long, default_value = "medium")]
         size: String,
@@ -67,6 +86,15 @@ enum Cmd {
     Cp(Transfer),
     /// Move files or folders to another folder on the NAS
     Mv(Transfer),
+    /// Download NAS files at full size into a local folder
+    Get {
+        /// NAS paths, e.g. /photo/2026/DSC_0042.JPG
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Local folder to write the files to
+        #[arg(long, short, default_value = ".")]
+        out: PathBuf,
+    },
     /// Set up (or change) the NAS connection and default folders
     Setup,
 }
@@ -90,6 +118,23 @@ struct Nas {
     sid: String,
 }
 
+/// One file or folder, from a NAS search or from the index.
+pub struct Hit {
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+/// What `find` looks for. A live search lets the NAS check name, extension and
+/// type; the index checks everything here.
+struct Query {
+    pattern: String,
+    ext: Option<String>,
+    filetype: &'static str,
+    path_terms: Vec<String>,
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -105,30 +150,161 @@ fn run(cli: Cli) -> Result<(), String> {
         return setup();
     }
     let config = Config::load()?;
-    let nas = Nas::login(&config, &config.password()?)?;
-    let result = match cli.command {
+    if !matches!(cli.command, Cmd::Index { .. }) {
+        warn_if_stale();
+    }
+    match cli.command {
         Cmd::Setup => unreachable!(),
-        Cmd::Shares => nas.shares().map(|shares| shares.iter().for_each(|s| println!("{s}"))),
-        Cmd::Thumb { paths, out, size } => nas.thumbs(&paths, &out, &size),
-        Cmd::Cp(t) => nas.transfer(&t, false),
-        Cmd::Mv(t) => nas.transfer(&t, true),
-        Cmd::Find { pattern, folders, all, ext, dirs, files, json } => {
-            let folders = if all {
-                nas.shares()?
-            } else if !folders.is_empty() {
-                folders
-            } else if !config.folders.is_empty() {
-                config.folders.clone()
-            } else {
-                return Err("no folders: pass --in PATH or --all, or add defaults with `syno setup`".into());
+        Cmd::Cp(t) => with_nas(&config, |nas| nas.transfer(&t, false)),
+        Cmd::Mv(t) => with_nas(&config, |nas| nas.transfer(&t, true)),
+        Cmd::Shares => with_nas(&config, |nas| nas.shares().map(|shares| shares.iter().for_each(|s| println!("{s}")))),
+        Cmd::Thumb { paths, out, size } => with_nas(&config, |nas| nas.thumbs(&paths, &out, &size)),
+        Cmd::Get { paths, out } => with_nas(&config, |nas| nas.get(&paths, &out)),
+        Cmd::Index { folders, all } => build_index(&config, folders, all),
+        Cmd::Find { pattern, folders, all, path_terms, ext, dirs, files, live, json } => {
+            let query = Query {
+                pattern: pattern.unwrap_or_else(|| "*".into()),
+                ext: ext.map(|e| e.trim_start_matches('.').to_lowercase()),
+                filetype: if dirs { "dir" } else if files { "file" } else { "all" },
+                path_terms: path_terms.iter().map(|t| t.to_lowercase()).collect(),
             };
-            eprintln!("searching {}", folders.join(", "));
-            let filetype = if dirs { "dir" } else if files { "file" } else { "all" };
-            nas.find(&pattern, &folders, ext.as_deref(), filetype, json)
+            find(&config, &query, folders, all, live, json)
         }
-    };
+    }
+}
+
+/// A reminder on every command while the index is older than two weeks.
+fn warn_if_stale() {
+    if let Some(age) = index::age().filter(|age| age.as_secs() > 14 * 86_400) {
+        eprintln!("note: the index is {} old, run `syno index` to refresh it", ago(age));
+    }
+}
+
+fn with_nas<T>(config: &Config, f: impl FnOnce(&Nas) -> Result<T, String>) -> Result<T, String> {
+    let nas = Nas::login(config, &config.password()?)?;
+    let result = f(&nas);
     nas.logout();
     result
+}
+
+/// `--in` folders, else the defaults from `syno setup`. `None` means `--all`.
+fn pick_folders(config: &Config, folders: Vec<String>, all: bool) -> Result<Option<Vec<String>>, String> {
+    if all {
+        Ok(None)
+    } else if !folders.is_empty() {
+        Ok(Some(folders))
+    } else if !config.folders.is_empty() {
+        Ok(Some(config.folders.clone()))
+    } else {
+        Err("no folders: pass --in PATH or --all, or add defaults with `syno setup`".into())
+    }
+}
+
+fn find(config: &Config, query: &Query, folders: Vec<String>, all: bool, live: bool, json: bool) -> Result<(), String> {
+    let folders = pick_folders(config, folders, all)?;
+    if let Some(index) = if live { None } else { index::open()? } {
+        let covered = match &folders {
+            Some(folders) => index.covers(folders),
+            None => index.header.all,
+        };
+        if covered {
+            let folders = folders.unwrap_or_else(|| index.header.roots.clone());
+            eprintln!("searching the index ({} old, `syno index` refreshes it, --live asks the NAS)", ago(index.age));
+            let pattern: Vec<char> = glob(&query.pattern).to_lowercase().chars().collect();
+            return index.each(|hit| {
+                if folders.iter().any(|f| index::inside(&hit.path, f)) && query.matches(&hit, &pattern) {
+                    print_hit(&hit, json);
+                }
+            });
+        }
+        eprintln!("the index does not cover these folders, asking the NAS");
+    }
+    with_nas(config, |nas| {
+        let folders = match folders {
+            Some(folders) => folders,
+            None => nas.shares()?,
+        };
+        eprintln!("searching {}", folders.join(", "));
+        nas.search(&query.pattern, &folders, query.ext.as_deref(), query.filetype, |hit| {
+            if query.matches_path(&hit) {
+                print_hit(&hit, json);
+            }
+            Ok(())
+        })
+    })
+}
+
+fn build_index(config: &Config, folders: Vec<String>, all: bool) -> Result<(), String> {
+    let folders = pick_folders(config, folders, all)?;
+    with_nas(config, |nas| {
+        let roots = match folders {
+            Some(folders) => folders,
+            None => nas.shares()?,
+        };
+        eprintln!("indexing {}", roots.join(", "));
+        let mut writer = index::Writer::create(&index::Header { all, roots: roots.clone() })?;
+        nas.search("*", &roots, None, "all", |hit| {
+            writer.add(&hit)?;
+            if writer.count % 10_000 == 0 {
+                eprint!("\r{} entries", writer.count);
+            }
+            Ok(())
+        })?;
+        let count = writer.finish()?;
+        eprintln!("\r{count} entries in {}", index::path().display());
+        Ok(())
+    })
+}
+
+impl Query {
+    fn matches_path(&self, hit: &Hit) -> bool {
+        let path = hit.path.to_lowercase();
+        self.path_terms.iter().all(|term| path.contains(term.as_str()))
+    }
+
+    /// `pattern` is the lowercased glob, prepared once per search.
+    fn matches(&self, hit: &Hit, pattern: &[char]) -> bool {
+        let name = file_name(&hit.path).to_lowercase();
+        let kind_ok = match self.filetype {
+            "dir" => hit.dir,
+            "file" => !hit.dir,
+            _ => true,
+        };
+        let ext_ok = self.ext.as_ref().is_none_or(|ext| name.rsplit_once('.').is_some_and(|(_, e)| e == ext));
+        kind_ok && ext_ok && wildcard(pattern, &name.chars().collect::<Vec<_>>()) && self.matches_path(hit)
+    }
+}
+
+/// `*` and `?` glob over the whole name.
+fn wildcard(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, n));
+            p += 1;
+        } else if let Some((sp, sn)) = star {
+            // Let the last * swallow one more character and retry.
+            star = Some((sp, sn + 1));
+            p = sp + 1;
+            n = sn + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+fn ago(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    match minutes {
+        0..60 => format!("{minutes} min"),
+        60..2880 => format!("{} h", minutes / 60),
+        _ => format!("{} days", minutes / 1440),
+    }
 }
 
 /// Ask for the connection, check the login, then ask for default folders.
@@ -237,28 +413,70 @@ impl Nas {
 
     /// Save each file's thumbnail as `<out>/<name>.jpg` and print the local path.
     /// A file that fails is reported and skipped.
-    fn thumbs(&self, paths: &[String], out: &std::path::Path, size: &str) -> Result<(), String> {
-        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-        let mut failed = 0;
-        let mut used = std::collections::HashSet::new();
-        for path in paths {
-            let name = path.rsplit('/').next().unwrap_or(path);
+    fn thumbs(&self, paths: &[String], out: &Path, size: &str) -> Result<(), String> {
+        each_file(paths, out, "thumbnails", |path, used| {
+            let name = file_name(path);
             let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-            // Same name from different folders gets a numbered suffix instead of overwriting.
-            let file = (1..)
-                .map(|n| if n == 1 { format!("{stem}.jpg") } else { format!("{stem} ({n}).jpg") })
-                .find(|f| used.insert(f.clone()))
-                .unwrap();
-            let target = out.join(file);
-            match self.thumb(path, size).and_then(|bytes| std::fs::write(&target, bytes).map_err(|e| e.to_string())) {
-                Ok(()) => println!("{}", target.display()),
-                Err(e) => {
-                    eprintln!("{path}: {e}");
-                    failed += 1;
-                }
-            }
+            let target = out.join(unique(used, &format!("{stem}.jpg")));
+            let bytes = self.thumb(path, size)?;
+            std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+            Ok(target)
+        })
+    }
+
+    /// Download each file at full size as `<out>/<name>` and print the local path.
+    /// A file that fails is reported and skipped.
+    fn get(&self, paths: &[String], out: &Path) -> Result<(), String> {
+        each_file(paths, out, "downloads", |path, used| {
+            let target = out.join(unique(used, file_name(path)));
+            self.download(path, &target)?;
+            Ok(target)
+        })
+    }
+
+    /// Stream one file to `target`. It goes to `<target>.part` first, so a broken
+    /// download never leaves a truncated file under the real name.
+    fn download(&self, path: &str, target: &Path) -> Result<(), String> {
+        let mut response = self
+            .http
+            .get(format!("{}/entry.cgi", self.base))
+            .query(&[
+                ("api", "SYNO.FileStation.Download"),
+                ("version", "2"),
+                ("method", "download"),
+                ("path", &serde_json::to_string(&[path]).unwrap()),
+                ("mode", "\"download\""),
+                ("_sid", &self.sid),
+            ])
+            // The 30 s client timeout covers the whole body; a big video needs longer.
+            .timeout(Duration::from_secs(6 * 3600))
+            .send()
+            .map_err(|e| e.to_string())?;
+        let is_json = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("json"));
+        if !response.status().is_success() {
+            // A missing file is a 404 with an HTML error page.
+            return Err(format!("download failed ({})", response.status()));
         }
-        if failed == 0 { Ok(()) } else { Err(format!("{failed} of {} thumbnails failed", paths.len())) }
+        if is_json {
+            // Other errors come back as JSON instead of the file.
+            let error: Value = response.json().unwrap_or_default();
+            return Err(format!("download failed (Synology error {})", error["error"]["code"]));
+        }
+        let mut part = target.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let result = std::fs::File::create(&part)
+            .and_then(|mut file| std::io::copy(&mut response, &mut file))
+            .and_then(|_| std::fs::rename(&part, target));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
     fn thumb(&self, path: &str, size: &str) -> Result<Vec<u8>, String> {
@@ -339,8 +557,15 @@ impl Nas {
             .collect())
     }
 
-    /// Start a search on the NAS and print hits as the pages arrive.
-    fn find(&self, pattern: &str, folders: &[String], ext: Option<&str>, filetype: &str, json: bool) -> Result<(), String> {
+    /// Start a search on the NAS and hand over hits as the pages arrive.
+    fn search(
+        &self,
+        pattern: &str,
+        folders: &[String],
+        ext: Option<&str>,
+        filetype: &str,
+        mut on_hit: impl FnMut(Hit) -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut params = vec![
             ("folder_path", serde_json::to_string(folders).unwrap()),
             ("recursive", "true".into()),
@@ -348,21 +573,21 @@ impl Nas {
             ("filetype", filetype.into()),
         ];
         if let Some(ext) = ext {
-            params.push(("extension", ext.trim_start_matches('.').into()));
+            params.push(("extension", ext.into()));
         }
         let task = self.call("SYNO.FileStation.Search", "start", &params)?;
         let taskid = task["taskid"].as_str().ok_or("search did not return a task id")?;
         // Quoted, or the NAS parses ids like "1796…60E1047708" as a number.
         let taskid = format!("\"{taskid}\"");
 
-        let result = self.collect(&taskid, json);
+        let result = self.collect(&taskid, &mut on_hit);
         let done = [("taskid", taskid)];
         let _ = self.call("SYNO.FileStation.Search", "stop", &done);
         let _ = self.call("SYNO.FileStation.Search", "clean", &done);
         result
     }
 
-    fn collect(&self, taskid: &str, json: bool) -> Result<(), String> {
+    fn collect(&self, taskid: &str, on_hit: &mut impl FnMut(Hit) -> Result<(), String>) -> Result<(), String> {
         let mut offset = 0;
         loop {
             let data = self.call(
@@ -381,7 +606,12 @@ impl Nas {
             }
             let hits = data["files"].as_array().cloned().unwrap_or_default();
             for hit in &hits {
-                print_hit(hit, json);
+                on_hit(Hit {
+                    path: hit["path"].as_str().unwrap_or_default().to_string(),
+                    dir: hit["isdir"].as_bool() == Some(true),
+                    size: hit["additional"]["size"].as_u64().unwrap_or(0),
+                    mtime: hit["additional"]["time"]["mtime"].as_i64().unwrap_or(0),
+                })?;
             }
             offset += hits.len() as u64;
             let finished = data["finished"].as_bool() == Some(true);
@@ -394,6 +624,43 @@ impl Nas {
             }
         }
     }
+}
+
+/// Run `fetch` for each NAS path, print the local file it wrote, and report
+/// failures without stopping. `fetch` gets the names already used in this run.
+fn each_file(
+    paths: &[String],
+    out: &Path,
+    what: &str,
+    mut fetch: impl FnMut(&str, &mut HashSet<String>) -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let mut used = HashSet::new();
+    let mut failed = 0;
+    for path in paths {
+        match fetch(path, &mut used) {
+            Ok(target) => println!("{}", target.display()),
+            Err(e) => {
+                eprintln!("{path}: {e}");
+                failed += 1;
+            }
+        }
+    }
+    if failed == 0 { Ok(()) } else { Err(format!("{failed} of {} {what} failed", paths.len())) }
+}
+
+fn file_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+/// `name`, or `stem (2).ext`, `stem (3).ext`, … if this run already wrote `name`.
+/// Same name from different folders gets a suffix instead of overwriting.
+fn unique(used: &mut HashSet<String>, name: &str) -> String {
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    (1..)
+        .map(|n| if n == 1 { name.to_string() } else { format!("{stem} ({n}){ext}") })
+        .find(|f| used.insert(f.clone()))
+        .unwrap()
 }
 
 /// Wrap plain text in `*…*`. The NAS does the same, but a bare number like `4358`
@@ -425,17 +692,13 @@ fn reason(code: &Value) -> String {
 
 // MARK: - Output
 
-fn print_hit(hit: &Value, json: bool) {
-    let path = hit["path"].as_str().unwrap_or_default();
-    let is_dir = hit["isdir"].as_bool() == Some(true);
-    let size = hit["additional"]["size"].as_u64().unwrap_or(0);
-    let mtime = hit["additional"]["time"]["mtime"].as_i64().unwrap_or(0);
+fn print_hit(hit: &Hit, json: bool) {
     if json {
-        let line = serde_json::json!({ "path": path, "dir": is_dir, "size": size, "mtime": mtime });
+        let line = serde_json::json!({ "path": hit.path, "dir": hit.dir, "size": hit.size, "mtime": hit.mtime });
         println!("{line}");
     } else {
-        let size = if is_dir { "dir".into() } else { human_size(size) };
-        println!("{}  {size:>8}  {path}", date(mtime));
+        let size = if hit.dir { "dir".into() } else { human_size(hit.size) };
+        println!("{}  {size:>8}  {}", date(hit.mtime), hit.path);
     }
 }
 
@@ -478,6 +741,35 @@ mod tests {
     fn formats_dates() {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1_709_251_200), "2024-03-01");
+    }
+
+    #[test]
+    fn numbers_duplicate_names() {
+        let mut used = HashSet::new();
+        assert_eq!(unique(&mut used, "a b.jpg"), "a b.jpg");
+        assert_eq!(unique(&mut used, "a b.jpg"), "a b (2).jpg");
+        assert_eq!(unique(&mut used, "README"), "README");
+        assert_eq!(unique(&mut used, "README"), "README (2)");
+        assert_eq!(file_name("/photo/Bärn/x y.jpg"), "x y.jpg");
+    }
+
+    #[test]
+    fn matches_globs() {
+        let m = |p: &str, n: &str| wildcard(&p.chars().collect::<Vec<_>>(), &n.chars().collect::<Vec<_>>());
+        assert!(m("*bern*", "2024.10.11 - rosengarten bern herbst"));
+        assert!(m("dscf????.raf", "dscf4358.raf"));
+        assert!(m("*", ""));
+        assert!(m("a*b*c", "axxbyyc"));
+        assert!(!m("*bern*", "basel"));
+        assert!(!m("dscf????.raf", "dscf435.raf"));
+    }
+
+    #[test]
+    fn checks_folders() {
+        assert!(index::inside("/photo/a/b.jpg", "/photo/a"));
+        assert!(index::inside("/photo/a/b.jpg", "/photo/a/"));
+        assert!(!index::inside("/photo/ab/c.jpg", "/photo/a"));
+        assert!(!index::inside("/photo/a", "/photo/a"));
     }
 
     #[test]
